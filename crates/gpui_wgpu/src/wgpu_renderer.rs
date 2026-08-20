@@ -1,6 +1,8 @@
 use crate::{CompositorGpuHint, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+use gpui::PaintSurface;
 use gpui::{
     AtlasTextureId, Background, Bounds, DevicePixels, GpuSpecs, Path, Point, PrimitiveBatch,
     ScaledPixels, Scene, Size, get_gamma_correction_ratios,
@@ -130,7 +132,6 @@ struct WgpuPipelines {
     mono_sprites: wgpu::RenderPipeline,
     subpixel_sprites: Option<wgpu::RenderPipeline>,
     poly_sprites: wgpu::RenderPipeline,
-    #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
 }
 
@@ -184,6 +185,7 @@ struct WgpuResources {
     pipelines: WgpuPipelines,
     bind_group_layouts: WgpuBindGroupLayouts,
     atlas_sampler: wgpu::Sampler,
+    surface_params: SurfaceParamsBuffer,
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
     path_globals_bind_group: wgpu::BindGroup,
@@ -194,7 +196,60 @@ struct WgpuResources {
     path_msaa_view: Option<wgpu::TextureView>,
 }
 
+/// Uniform storage for the `SurfaceParams` of every surface drawn in a frame.
+///
+/// Each surface binds its own slice of the buffer (`index * stride`), so all
+/// surfaces in a frame can be written up front without dynamic offsets.
+struct SurfaceParamsBuffer {
+    buffer: wgpu::Buffer,
+    /// Bytes between consecutive entries; a multiple of the device's
+    /// minimum uniform buffer offset alignment.
+    stride: u64,
+    capacity: u64,
+}
+
+impl SurfaceParamsBuffer {
+    const INITIAL_CAPACITY: u64 = 4;
+
+    fn new(device: &wgpu::Device, capacity: u64) -> Self {
+        let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment);
+        let stride = (std::mem::size_of::<SurfaceParams>() as u64).next_multiple_of(alignment);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("surface_params_buffer"),
+            size: stride * capacity,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            buffer,
+            stride,
+            capacity,
+        }
+    }
+
+    fn offset(&self, index: u64) -> u64 {
+        debug_assert!(index < self.capacity);
+        index * self.stride
+    }
+
+    fn binding(&self, index: u64) -> wgpu::BindingResource<'_> {
+        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: &self.buffer,
+            offset: self.offset(index),
+            size: NonZeroU64::new(std::mem::size_of::<SurfaceParams>() as u64),
+        })
+    }
+}
+
 impl WgpuResources {
+    /// Grow the surface uniform buffer so it can hold `count` entries.
+    fn reserve_surface_params(&mut self, count: u64) {
+        if count > self.surface_params.capacity {
+            let capacity = count.next_power_of_two();
+            self.surface_params = SurfaceParamsBuffer::new(&self.device, capacity);
+        }
+    }
+
     fn invalidate_intermediate_textures(&mut self) {
         self.path_intermediate_texture = None;
         self.path_intermediate_view = None;
@@ -451,6 +506,9 @@ impl WgpuRenderer {
             ..Default::default()
         });
 
+        let surface_params =
+            SurfaceParamsBuffer::new(&device, SurfaceParamsBuffer::INITIAL_CAPACITY);
+
         let uniform_alignment = device.limits().min_uniform_buffer_offset_alignment as u64;
         let globals_size = std::mem::size_of::<GlobalParams>() as u64;
         let gamma_size = std::mem::size_of::<GammaParams>() as u64;
@@ -568,6 +626,7 @@ impl WgpuRenderer {
             pipelines,
             bind_group_layouts,
             atlas_sampler,
+            surface_params,
             globals_buffer,
             globals_bind_group,
             path_globals_bind_group,
@@ -715,16 +774,6 @@ impl WgpuRenderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
@@ -1249,6 +1298,13 @@ impl WgpuRenderer {
         self.dual_source_blending
     }
 
+    /// The device and queue this renderer draws with, for rendering content
+    /// that is later composited via [`gpui::Window::paint_surface`].
+    pub fn gpu_context(&self) -> (Arc<wgpu::Device>, Arc<wgpu::Queue>) {
+        let resources = self.resources();
+        (Arc::clone(&resources.device), Arc::clone(&resources.queue))
+    }
+
     pub fn gpu_specs(&self) -> GpuSpecs {
         GpuSpecs {
             is_software_emulated: self.adapter_info.device_type == wgpu::DeviceType::Cpu,
@@ -1344,6 +1400,9 @@ impl WgpuRenderer {
         let frame_view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+
+        self.resources_mut()
+            .reserve_surface_params(scene.surfaces.len() as u64);
 
         let gamma_params = GammaParams {
             gamma_ratios: self.rendering_params.gamma_ratios,
@@ -1526,8 +1585,13 @@ impl WgpuRenderer {
                         instance_range(range),
                         &mut pass,
                     ),
-                    // Surfaces are macOS-only for video playback and are not
-                    // implemented by the WGPU renderer.
+                    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                    PrimitiveBatch::Surfaces(range) => {
+                        self.draw_surfaces(&scene.surfaces, range, &mut pass);
+                    }
+                    // No other wgpu platform has a way to hand the renderer an
+                    // external texture yet.
+                    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
                     PrimitiveBatch::Surfaces(_surfaces) => {}
                 }
             }
@@ -1644,6 +1708,66 @@ impl WgpuRenderer {
             sprite_instances.first_instance + range.start
                 ..sprite_instances.first_instance + range.end,
         );
+    }
+
+    /// Draw `surfaces[range]`, each sampling its own external texture view.
+    ///
+    /// Surfaces whose `texture_view` is not an `Arc<wgpu::TextureView>` are
+    /// skipped; that is a programming error on the embedder's side, not a GPU
+    /// fault, so it is logged rather than failing the frame.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn draw_surfaces(
+        &self,
+        surfaces: &[PaintSurface],
+        range: Range<usize>,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) {
+        let resources = self.resources();
+        pass.set_pipeline(&resources.pipelines.surfaces);
+        pass.set_bind_group(0, &resources.globals_bind_group, &[]);
+
+        for index in range {
+            let surface = &surfaces[index];
+            let Some(texture_view) = surface.texture_view.downcast_ref::<wgpu::TextureView>()
+            else {
+                warn!("PaintSurface::texture_view is not an Arc<wgpu::TextureView>; skipping");
+                continue;
+            };
+
+            let index = index as u64;
+            let params = SurfaceParams {
+                bounds: surface.bounds.into(),
+                content_mask: surface.content_mask.bounds.into(),
+            };
+            resources.queue.write_buffer(
+                &resources.surface_params.buffer,
+                resources.surface_params.offset(index),
+                bytemuck::bytes_of(&params),
+            );
+
+            let bind_group = resources
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("surface_bind_group"),
+                    layout: &resources.bind_group_layouts.surfaces,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: resources.surface_params.binding(index),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(texture_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&resources.atlas_sampler),
+                        },
+                    ],
+                });
+            pass.set_bind_group(1, &bind_group, &[]);
+            pass.draw(0..4, 0..1);
+        }
     }
 
     unsafe fn instance_bytes<T>(instances: &[T]) -> &[u8] {

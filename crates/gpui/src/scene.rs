@@ -771,6 +771,12 @@ pub struct PaintSurface {
     pub content_mask: ContentMask<ScaledPixels>,
     #[cfg(target_os = "macos")]
     pub image_buffer: core_video::pixel_buffer::CVPixelBuffer,
+    /// A type-erased `wgpu::TextureView` sampled by the wgpu renderer.
+    ///
+    /// Erased so that `gpui` itself does not depend on `wgpu`; the renderer
+    /// downcasts it and skips the surface if the type does not match.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub texture_view: std::sync::Arc<dyn std::any::Any + Send + Sync>,
 }
 
 impl From<PaintSurface> for Primitive {

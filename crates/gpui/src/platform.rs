@@ -913,6 +913,16 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_client_inset(&self, _inset: Pixels) {}
     fn gpu_specs(&self) -> Option<GpuSpecs>;
 
+    /// Returns the renderer's GPU device and queue, if the backend exposes them.
+    ///
+    /// On the wgpu backends the `Box` holds an
+    /// `(Arc<wgpu::Device>, Arc<wgpu::Queue>)` tuple. Type-erased so that
+    /// `gpui` itself does not depend on `wgpu`.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn gpu_context(&self) -> Option<Box<dyn std::any::Any>> {
+        None
+    }
+
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
 
     // Mobile platform methods.
